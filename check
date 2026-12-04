@@ -1,0 +1,88 @@
+#!/bin/bash
+# Everything verifiable without a running shell. Run before every commit.
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+fail=0
+step() { printf '\n== %s\n' "$1"; }
+
+step "manifest"
+python3 -I -c 'import json,sys; json.load(open("manifest.json")); json.load(open("i18n/en.json")); json.load(open("auth-signatures.json"))' || fail=1
+if command -v omarchy >/dev/null; then
+  tmp=$(mktemp -d)
+  rsync -a --exclude .git --exclude test ./ "$tmp/plugin/"
+  omarchy plugin validate "$tmp/plugin" || fail=1
+  rm -rf "$tmp"
+fi
+
+step "python helper"
+python3 -I -m py_compile bin/omarclone && rm -rf bin/__pycache__ || fail=1
+python3 -I test/helper_test.py || fail=1
+
+step "model"
+node test/model-test.js || fail=1
+
+step "shell scripts"
+for f in dev-install check; do bash -n "$f" || fail=1; done
+if command -v shellcheck >/dev/null; then shellcheck dev-install check || fail=1; fi
+
+step "i18n keys used in QML exist in en.json"
+python3 -I - <<'EOF' || fail=1
+import json, re, glob, sys
+keys = set(json.load(open("i18n/en.json")))
+used = set()
+for f in glob.glob("*.qml"):
+    used |= set(re.findall(r'strings\.tn?\("([^"]+)"\s*[,)]', open(f).read()))
+states = ["unmounted","unmountable","mounted","uploading","starting","stopped","signin","mount-failed","not-responding","upload-failing","unreachable"]
+used |= {"state." + s for s in states}
+used |= {"notify." + s for s in ["signin","mount-failed","not-responding","upload-failing","unreachable","stopped"]}
+used |= {"action." + a for a in ["signin","refresh","open"]}
+missing = sorted(k for k in used if k not in keys)
+if missing:
+    print("missing keys:", ", ".join(missing)); sys.exit(1)
+print(len(used), "keys ok")
+EOF
+
+step "translations match en.json"
+python3 -I - <<'EOF2' || fail=1
+import json, glob, re, sys
+en = json.load(open("i18n/en.json"))
+ph = lambda v: sorted(set(re.findall(r"%\d", json.dumps(v))))
+bad = []
+for f in sorted(glob.glob("i18n/*.json")):
+    if f.endswith("/en.json"):
+        continue
+    for k, v in json.load(open(f)).items():
+        if k not in en:
+            bad.append("%s: unknown key %s" % (f, k))
+        elif isinstance(en[k], dict) != isinstance(v, dict):
+            bad.append("%s: %s must be %s" % (f, k, "a plural object" if isinstance(en[k], dict) else "a string"))
+        elif isinstance(v, dict) and "other" not in v:
+            bad.append("%s: %s needs an \"other\" form" % (f, k))
+        elif ph(v) != ph(en[k]):
+            bad.append("%s: %s placeholders %s, English has %s" % (f, k, ph(v), ph(en[k])))
+if bad:
+    print("\n".join(bad)); sys.exit(1)
+print("ok")
+EOF2
+
+step "every QML Text is PlainText"
+python3 -I - <<'EOF' || fail=1
+import re, glob, sys
+bad = []
+for f in glob.glob("*.qml"):
+    src = open(f).read()
+    for m in re.finditer(r'\b(Text)\s*\{', src):
+        depth, i = 1, m.end()
+        while depth and i < len(src):
+            depth += {"{": 1, "}": -1}.get(src[i], 0); i += 1
+        body = src[m.end():i]
+        if "textFormat: Text.PlainText" not in body.split("\n  }")[0] and "textFormat: Text.PlainText" not in body:
+            bad.append("%s:%d" % (f, src[:m.start()].count("\n") + 1))
+if bad:
+    print("Text without PlainText:", ", ".join(bad)); sys.exit(1)
+print("ok")
+EOF
+
+echo
+if [ $fail -eq 0 ]; then echo "check: all passed"; else echo "check: FAILED"; fi
+exit $fail

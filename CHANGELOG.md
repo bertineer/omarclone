@@ -1,0 +1,21 @@
+# Changelog
+
+Notable changes to omarclone. Versions follow [Semantic Versioning](https://semver.org); the version
+lives in `manifest.json`.
+
+## Unreleased
+
+## 0.1.0
+
+First release.
+
+- A cloud in the bar for every rclone remote: dimmed when nothing is set up, red when a remote needs
+  you, with an arrow while files upload.
+- Mount any remote at `~/Cloud/<name>` with on-demand caching: files download when opened and leave the
+  disk after 30 days unused.
+- One-click rclone install, and a user service that remounts everything at login.
+- Add a remote, or sign in to one again, from the panel, for every backend rclone supports, including
+  2FA questions and browser sign-ins.
+- Detects expired sign-ins (iCloud's 30-day token, OAuth `invalid_grant` and more) from
+  `auth-signatures.json`, and notifies once.
+- Periodic refresh for providers that don't report changes, such as iCloud Drive.

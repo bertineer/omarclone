@@ -1,0 +1,55 @@
+name: Bug report
+description: Something in omarclone doesn't work as described.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. If a provider's session expired but omarclone didn't say **Sign in again**,
+        use the **Sign-in not detected** form instead.
+
+        **Before pasting anything below, remove account names, email addresses and private paths.**
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Click the cloud
+        2. Flip the switch on my Google Drive remote
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Provider (rclone backend type)
+      description: The type shown under the remote's name in the panel, or from `rclone listremotes --long`.
+      placeholder: drive, onedrive, iclouddrive, s3, ...
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: Output of `omarchy version; rclone version | head -1; jq -r .version ~/.config/omarchy/plugins/bertineer.omarclone/manifest.json`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: omarclone status
+      description: Output of `~/.config/omarchy/plugins/bertineer.omarclone/bin/omarclone status`
+      render: json
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        `journalctl --user -u omarclone -n 50 --no-pager`, and for panel problems
+        `grep -a omarclone /run/user/$UID/quickshell/by-id/*/log.log | tail -50`
+      render: text

@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "bertineer.omarclone",
+  "name": "omarclone",
+  "version": "0.1.0",
+  "author": "bertineer",
+  "license": "MIT",
+  "description": "Every rclone remote in the bar: mount clouds under ~/Cloud, see their health, refresh them, and sign in again when a provider asks.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "omarclone",
+    "description": "Mount and watch your rclone remotes (iCloud, Google Drive, OneDrive, S3 and more).",
+    "category": "Files",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshMinutes": 10,
+      "notifications": true
+    },
+    "schema": [
+      {
+        "key": "refreshMinutes",
+        "type": "integer",
+        "label": "Check mounted remotes for changes every (minutes)",
+        "min": 1,
+        "max": 240,
+        "step": 1,
+        "defaultValue": 10
+      },
+      {
+        "key": "notifications",
+        "type": "boolean",
+        "label": "Notify when a remote needs attention",
+        "defaultValue": true
+      }
+    ]
+  }
+}

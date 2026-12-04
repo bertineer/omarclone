@@ -1,0 +1,24 @@
+name: Idea or feature request
+description: Suggest something omarclone could do.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        omarclone aims to work the same way for every rclone backend and to stay low-touch, so ideas that
+        help everyone fit best. Ideas for a single provider are welcome too; there may be a general way to do them.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The problem, in your own words, before any solution.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
+  - type: textarea
+    id: workaround
+    attributes:
+      label: What do you do today instead?

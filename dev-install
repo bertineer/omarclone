@@ -1,0 +1,9 @@
+#!/bin/bash
+# Copy this checkout into Omarchy's plugin folder (the registry refuses a
+# symlinked plugin folder). Saving there reloads the plugin live.
+set -euo pipefail
+src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+dest="$HOME/.config/omarchy/plugins/bertineer.omarclone"
+mkdir -p "$dest"
+rsync -a --delete --exclude .git --exclude test --exclude dev-install --exclude check --exclude '__pycache__' "$src/" "$dest/"
+echo "installed to $dest"

@@ -1,0 +1,21 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Python 3, Node.js and shellcheck come with the runner. The Omarchy manifest
+      # validation step is skipped here because `omarchy` isn't installed.
+      - run: ./check

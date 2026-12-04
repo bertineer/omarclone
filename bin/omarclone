@@ -1,0 +1,886 @@
+#!/usr/bin/env python3
+"""omarclone helper: talks to one `rclone rcd` over a private unix socket.
+
+Everything the bar plugin does goes through this file, and everything this file
+does goes through rclone's own remote-control API, so every backend (iCloud,
+Google Drive, OneDrive, S3, SFTP...) behaves the same way.
+
+Subcommands (all output is one JSON object on stdout):
+  status                     health of the daemon and every remote
+  rc <command>               raw rc call; parameters are read as JSON from stdin
+                             (keeps passwords and 2FA codes out of argv)
+  mount <remote> [--folder NAME]
+  unmount <remote> [--force]
+  remount <remote>           after a sign-in, so the mount uses the new session
+  refresh <remote>           probe the remote, then refresh its listings
+  forget <remote>            unmount and stop managing it (the remote is kept)
+  delete-remote <remote>     forget, then delete the remote from rclone's config
+  restore                    remount everything enabled (run by the service)
+  cleanup                    lazy-unmount stale rclone mounts (run by the service)
+  setup | teardown           install/start or stop/remove the user service
+
+Standard library only. Python 3 ships with Omarchy (uwsm depends on it).
+"""
+
+import errno
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "omarclone")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid(), "omarclone")
+SOCKET = os.environ.get("OMARCLONE_SOCKET") or os.path.join(RUNTIME_DIR, "rc.sock")
+HEALTH_FILE = os.path.join(RUNTIME_DIR, "health.json")
+UNIT_NAME = "omarclone.service"
+UNIT_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "systemd", "user")
+UNIT_FILE = os.path.join(UNIT_DIR, UNIT_NAME)
+UNIT_MARKER = "# managed-by: omarclone"
+PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SIGNATURES_FILE = os.path.join(PLUGIN_DIR, "auth-signatures.json")
+
+DEFAULT_MOUNT_ROOT = "~/Cloud"
+DEFAULT_VFS = {
+    "CacheMode": "full",
+    "CacheMaxAge": "720h",
+    "CacheMaxSize": "50G",
+    "CacheMinFreeSpace": "100G",
+    "DirCacheTime": "1h",
+    "Umask": 0o077,
+}
+# Remote names rclone accepts, minus anything that could be read as an option
+# or escape the mount root. Names outside this are listed but not mountable.
+NAME_RE = re.compile(r"^[A-Za-z0-9_@+][A-Za-z0-9_.@+ -]{0,63}$")
+MAX_TEXT = 400
+PROBE_TIMEOUT = 3.0
+
+
+class Fail(Exception):
+    """An error to report to the panel as {"ok": false, "error": ...}."""
+
+    def __init__(self, message, code="error"):
+        super().__init__(message)
+        self.code = code
+
+
+# ---------------------------------------------------------------- small utils
+
+def clip(text, limit=MAX_TEXT):
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def now():
+    return int(time.time())
+
+
+def ensure_runtime_dir():
+    os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
+    os.chmod(RUNTIME_DIR, 0o700)
+
+
+def read_json(path, fallback):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, type(fallback)) else fallback
+    except (OSError, ValueError):
+        return fallback
+
+
+def write_json(path, data, mode=0o600):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+class Locked:
+    """Serialise read-modify-write of our state files across processes."""
+
+    def __init__(self, name):
+        ensure_runtime_dir()
+        self.path = os.path.join(RUNTIME_DIR, name + ".lock")
+
+    def __enter__(self):
+        self.fh = open(self.path, "a")
+        fcntl.flock(self.fh, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.fh, fcntl.LOCK_UN)
+        self.fh.close()
+
+
+def valid_name(name):
+    return bool(NAME_RE.match(name or "")) and ".." not in name
+
+
+def require_name(name):
+    if not valid_name(name):
+        raise Fail("This remote name can't be mounted. Rename it in rclone (letters, digits, _ . @ + - and spaces).", "bad-name")
+    return name
+
+
+def load_signatures():
+    data = read_json(SIGNATURES_FILE, {})
+    sigs = data.get("signin") if isinstance(data, dict) else None
+    return [str(s).lower() for s in sigs if isinstance(s, str) and s] if isinstance(sigs, list) else []
+
+
+def is_signin_error(text, signatures=None):
+    low = str(text or "").lower()
+    return any(sig in low for sig in (signatures if signatures is not None else load_signatures()))
+
+
+# ---------------------------------------------------------------- config file
+
+def load_config():
+    cfg = read_json(CONFIG_FILE, {})
+    root = cfg.get("mountRoot") if isinstance(cfg.get("mountRoot"), str) else DEFAULT_MOUNT_ROOT
+    mounts = cfg.get("mounts") if isinstance(cfg.get("mounts"), dict) else {}
+    clean = {}
+    for name, entry in mounts.items():
+        if not valid_name(name) or not isinstance(entry, dict):
+            continue
+        folder = entry.get("folder") if isinstance(entry.get("folder"), str) else name
+        if not valid_name(folder):
+            folder = name
+        vfs = entry.get("vfs") if isinstance(entry.get("vfs"), dict) else {}
+        clean[name] = {"enabled": entry.get("enabled") is True, "folder": folder, "vfs": vfs}
+    return {"version": 1, "mountRoot": root, "mounts": clean}
+
+
+def save_config(cfg):
+    write_json(CONFIG_FILE, cfg)
+
+
+def mount_root(cfg):
+    root = os.path.abspath(os.path.expanduser(cfg.get("mountRoot") or DEFAULT_MOUNT_ROOT))
+    if root in ("/", HOME):
+        root = os.path.join(HOME, "Cloud")
+    return root
+
+
+def mount_point(cfg, name):
+    entry = cfg["mounts"].get(name) or {}
+    folder = entry.get("folder") or name
+    return os.path.join(mount_root(cfg), folder)
+
+
+# ---------------------------------------------------------------- health file
+
+def load_health():
+    data = read_json(HEALTH_FILE, {})
+    return {k: v for k, v in data.items() if isinstance(v, dict)}
+
+
+def record_health(name, ok=None, error=None, mount_error=None):
+    """Remember the last probe per remote. A sign-in failure stays latched until
+    a probe succeeds, so a flapping restart can't hide it (idea from
+    jonspinks/omarchy-rclone, MIT)."""
+    with Locked("health"):
+        health = load_health()
+        entry = health.get(name, {})
+        if ok:
+            entry.update({"lastOk": now(), "lastError": "", "signin": False, "failures": 0})
+        if error is not None:
+            entry["lastError"] = clip(error)
+            entry["lastErrorAt"] = now()
+            entry["failures"] = int(entry.get("failures") or 0) + 1
+            if is_signin_error(error):
+                entry["signin"] = True
+        if mount_error is not None:
+            entry["mountError"] = clip(mount_error)
+            if mount_error and is_signin_error(mount_error):
+                entry["signin"] = True
+        health[name] = entry
+        ensure_runtime_dir()
+        write_json(HEALTH_FILE, health)
+
+
+# ---------------------------------------------------------------- rc client
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path, timeout):
+        super().__init__("localhost", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.unix_path)
+        self.sock = sock
+
+
+def rc(command, params=None, timeout=30.0):
+    """POST one rc command. Returns the decoded result or raises Fail. rclone's
+    error replies echo the request back under "input"; that can hold a password
+    or 2FA code, so it is dropped here and never shown or logged."""
+    if not re.match(r"^[a-z]+(/[a-z0-9_-]+)+$", command or "", re.I):
+        raise Fail("bad rc command", "bad-command")
+    body = json.dumps(params or {}).encode("utf-8")
+    try:
+        conn = UnixHTTPConnection(SOCKET, timeout)
+        conn.request("POST", "/" + command, body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read(4 * 1024 * 1024 + 1)
+        conn.close()
+    except FileNotFoundError:
+        raise Fail("The omarclone service isn't running.", "daemon-down")
+    except ConnectionRefusedError:
+        raise Fail("The omarclone service isn't running.", "daemon-down")
+    except socket.timeout:
+        raise Fail("rclone didn't answer in time.", "timeout")
+    except OSError as exc:
+        raise Fail("Can't reach rclone: %s" % exc.strerror, "daemon-down")
+    if len(raw) > 4 * 1024 * 1024:
+        raise Fail("rclone's answer was too large.", "too-large")
+    try:
+        data = json.loads(raw.decode("utf-8") or "{}")
+    except ValueError:
+        raise Fail("rclone sent something unreadable.", "bad-reply")
+    if resp.status != 200:
+        message = data.get("error") if isinstance(data, dict) else None
+        raise Fail(clip(message or "rclone error %d" % resp.status), "rc-error")
+    return data
+
+
+def daemon_up():
+    try:
+        rc("core/version", timeout=3)
+        return True
+    except Fail:
+        return False
+
+
+def wait_for_daemon(seconds=30):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if daemon_up():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+# ---------------------------------------------------------------- rclone facts
+
+def rclone_path():
+    return shutil.which("rclone")
+
+
+def rclone_version():
+    exe = rclone_path()
+    if not exe:
+        return ""
+    try:
+        out = subprocess.run([exe, "version"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    first = out.splitlines()[0] if out else ""
+    return clip(first.replace("rclone ", ""), 40)
+
+
+def list_remotes():
+    """[{name, type}] from `rclone listremotes --long`: names and types only,
+    never the config contents."""
+    exe = rclone_path()
+    if not exe:
+        return []
+    try:
+        out = subprocess.run([exe, "listremotes", "--long"], capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    remotes = []
+    for line in out.splitlines()[:200]:
+        if ":" not in line:
+            continue
+        name, _, rtype = line.partition(":")
+        name = name.strip()
+        rtype = rtype.strip().split()[0] if rtype.strip() else ""
+        if name:
+            remotes.append({"name": clip(name, 80), "type": clip(rtype, 40)})
+    return remotes
+
+
+def proc_mounts():
+    """{mountpoint: fstype} for rclone FUSE mounts."""
+    found = {}
+    try:
+        with open("/proc/self/mounts", "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 3 and parts[2].startswith("fuse.rclone"):
+                    point = parts[1].replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+                    found[point] = parts[2]
+    except OSError:
+        pass
+    return found
+
+
+def rc_mounts():
+    """{mountpoint: fs name rclone uses for that mount's VFS}."""
+    data = rc("mount/listmounts", timeout=5)
+    out = {}
+    for item in data.get("mountPoints") or []:
+        if isinstance(item, dict) and item.get("MountPoint"):
+            out[str(item["MountPoint"])] = str(item.get("Fs") or "")
+    return out
+
+
+def probe_responsive(point):
+    """stat the mount point in a child with a hard timeout. A probe stuck in the
+    kernel is never started twice: its pid is remembered until it exits."""
+    ensure_runtime_dir()
+    key = hashlib.sha1(point.encode("utf-8")).hexdigest()[:16]
+    pidfile = os.path.join(RUNTIME_DIR, "probe-%s.pid" % key)
+    try:
+        old = int(open(pidfile).read().strip() or "0")
+    except (OSError, ValueError):
+        old = 0
+    if old and os.path.exists("/proc/%d" % old):
+        return False
+    try:
+        proc = subprocess.Popen(["stat", "--", point], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+    with open(pidfile, "w") as fh:
+        fh.write(str(proc.pid))
+    try:
+        rc_code = proc.wait(PROBE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return False
+    try:
+        os.unlink(pidfile)
+    except OSError:
+        pass
+    return rc_code == 0
+
+
+def unit_state():
+    installed = os.path.exists(UNIT_FILE)
+    ours = False
+    if installed:
+        try:
+            ours = UNIT_MARKER in open(UNIT_FILE, encoding="utf-8").read()
+        except OSError:
+            pass
+    active = "inactive"
+    enabled = "disabled"
+    if installed and shutil.which("systemctl"):
+        try:
+            active = subprocess.run(["systemctl", "--user", "is-active", UNIT_NAME], capture_output=True, text=True, timeout=5).stdout.strip() or "unknown"
+            enabled = subprocess.run(["systemctl", "--user", "is-enabled", UNIT_NAME], capture_output=True, text=True, timeout=5).stdout.strip() or "unknown"
+        except (OSError, subprocess.TimeoutExpired):
+            active = "unknown"
+    return {"installed": installed, "ours": ours, "active": active, "enabled": enabled}
+
+
+# ---------------------------------------------------------------- status
+
+def classify(remote, signatures):
+    """One state per remote, most urgent first."""
+    if not remote["mountable"]:
+        return "unmountable"
+    if not remote["enabled"]:
+        return "unmounted"
+    if remote.get("signin"):
+        return "signin"
+    if not remote["daemon"]:
+        return "stopped"
+    if not remote["mounted"]:
+        return "mount-failed" if remote.get("mountError") else "starting"
+    if remote.get("responsive") is False:
+        return "not-responding"
+    if remote.get("erroredFiles"):
+        return "upload-failing"
+    if remote.get("lastError") and int(remote.get("failures") or 0) > 0:
+        return "unreachable"
+    if remote.get("uploadsInProgress") or remote.get("uploadsQueued"):
+        return "uploading"
+    return "mounted"
+
+
+def cmd_status(_args):
+    cfg = load_config()
+    root = mount_root(cfg)
+    exe = rclone_path()
+    out = {
+        "ok": True,
+        "rclone": {"installed": bool(exe), "version": rclone_version() if exe else ""},
+        "fuse": bool(shutil.which("fusermount3")),
+        "service": unit_state(),
+        "daemon": False,
+        "mountRoot": root,
+        "remotes": [],
+    }
+    if not exe:
+        return out
+    daemon = daemon_up()
+    out["daemon"] = daemon
+    mounted_rc = {}
+    if daemon:
+        try:
+            mounted_rc = rc_mounts()
+        except Fail:
+            mounted_rc = {}
+    kernel = proc_mounts()
+    health = load_health()
+    signatures = load_signatures()
+    for item in list_remotes():
+        name = item["name"]
+        entry = cfg["mounts"].get(name, {})
+        mountable = valid_name(name)
+        point = mount_point(cfg, name) if mountable else ""
+        remote = {
+            "name": name,
+            "type": item["type"],
+            "mountable": mountable,
+            "enabled": bool(entry.get("enabled")),
+            "folder": entry.get("folder") or name,
+            "mountPoint": point,
+            "mounted": bool(point) and point in mounted_rc and point in kernel,
+            "daemon": daemon,
+            "responsive": None,
+            "cacheBytes": 0,
+            "uploadsInProgress": 0,
+            "uploadsQueued": 0,
+            "erroredFiles": 0,
+        }
+        h = health.get(name, {})
+        remote.update({
+            "signin": bool(h.get("signin")),
+            "lastOk": h.get("lastOk") or 0,
+            "lastError": h.get("lastError") or "",
+            "failures": int(h.get("failures") or 0),
+            "mountError": h.get("mountError") or "",
+        })
+        if remote["mounted"]:
+            remote["responsive"] = probe_responsive(point)
+            fs_name = mounted_rc.get(point) or (name + ":")
+            try:
+                stats = rc("vfs/stats", {"fs": fs_name}, timeout=5)
+                cache = stats.get("diskCache") or {}
+                remote["cacheBytes"] = int(cache.get("bytesUsed") or 0)
+                remote["uploadsInProgress"] = int(cache.get("uploadsInProgress") or 0)
+                remote["uploadsQueued"] = int(cache.get("uploadsQueued") or 0)
+                remote["erroredFiles"] = int(cache.get("erroredFiles") or 0)
+            except Fail:
+                pass
+        remote["state"] = classify(remote, signatures)
+        out["remotes"].append(remote)
+    return out
+
+
+# ---------------------------------------------------------------- mounting
+
+def is_stale(point):
+    try:
+        os.stat(point)
+        return False
+    except OSError as exc:
+        return exc.errno in (errno.ENOTCONN, errno.EIO)
+
+
+def lazy_unmount(point):
+    exe = shutil.which("fusermount3") or shutil.which("fusermount")
+    if exe:
+        subprocess.run([exe, "-uz", point], capture_output=True, timeout=15)
+
+
+def fs_features(remote):
+    try:
+        info = rc("operations/fsinfo", {"fs": remote + ":"}, timeout=30)
+        return info.get("Features") or {}
+    except Fail:
+        return {}
+
+
+def do_mount(cfg, name):
+    point = mount_point(cfg, name)
+    root = mount_root(cfg)
+    os.makedirs(root, mode=0o755, exist_ok=True)
+    if point in proc_mounts():
+        if point in rc_mounts():
+            return point
+        lazy_unmount(point)
+    elif is_stale(point):
+        lazy_unmount(point)
+    os.makedirs(point, mode=0o700, exist_ok=True)
+    if os.listdir(point):
+        raise Fail("%s isn't empty, so it can't be used as the mount folder." % point, "not-empty")
+    vfs = dict(DEFAULT_VFS)
+    vfs.update({k: v for k, v in (cfg["mounts"].get(name, {}).get("vfs") or {}).items() if k in DEFAULT_VFS or k in ("PollInterval", "ReadOnly")})
+    if "PollInterval" not in vfs:
+        vfs["PollInterval"] = "1m" if fs_features(name).get("ChangeNotify") else "0"
+    params = {"fs": name + ":", "mountPoint": point, "vfsOpt": vfs, "mountOpt": {"VolumeName": name}}
+    try:
+        rc("mount/mount", params, timeout=60)
+    except Fail as exc:
+        record_health(name, mount_error=str(exc))
+        try:
+            if not os.listdir(point):
+                os.rmdir(point)
+        except OSError:
+            pass
+        raise
+    record_health(name, mount_error="")
+    return point
+
+
+def ensure_daemon():
+    if daemon_up():
+        return
+    state = unit_state()
+    if state["installed"]:
+        subprocess.run(["systemctl", "--user", "start", UNIT_NAME], capture_output=True, timeout=30)
+        if wait_for_daemon(20):
+            return
+    raise Fail("The omarclone service isn't running. Use Set up in the panel.", "daemon-down")
+
+
+def pending_uploads(fs_name):
+    try:
+        cache = (rc("vfs/stats", {"fs": fs_name}, timeout=5).get("diskCache") or {})
+    except Fail:
+        return 0
+    return int(cache.get("uploadsInProgress") or 0) + int(cache.get("uploadsQueued") or 0)
+
+
+def do_unmount(cfg, name, force=False):
+    point = mount_point(cfg, name)
+    mounted = rc_mounts() if daemon_up() else {}
+    if point in mounted:
+        waiting = pending_uploads(mounted[point])
+        if waiting and not force:
+            raise Fail("%d file(s) are still uploading. Wait, or unmount anyway (they upload next time it mounts)." % waiting, "uploads-pending")
+        rc("mount/unmount", {"mountPoint": point}, timeout=60)
+    elif point in proc_mounts() or is_stale(point):
+        lazy_unmount(point)
+    try:
+        if os.path.isdir(point) and not os.listdir(point):
+            os.rmdir(point)
+    except OSError:
+        pass
+    return point
+
+
+def set_enabled(name, enabled, folder=None):
+    with Locked("config"):
+        cfg = load_config()
+        entry = cfg["mounts"].get(name, {"enabled": False, "folder": name, "vfs": {}})
+        entry["enabled"] = enabled
+        if folder:
+            entry["folder"] = folder
+        cfg["mounts"][name] = entry
+        save_config(cfg)
+        return cfg
+
+
+def known_remote(name):
+    if name not in {r["name"] for r in list_remotes()}:
+        raise Fail("rclone has no remote called %s." % name, "unknown-remote")
+
+
+def cmd_mount(args):
+    name = require_name(args.get("remote"))
+    folder = args.get("folder")
+    if folder is not None and not valid_name(folder):
+        raise Fail("That folder name isn't allowed.", "bad-name")
+    known_remote(name)
+    ensure_daemon()
+    cfg = set_enabled(name, True, folder)
+    point = do_mount(cfg, name)
+    return {"ok": True, "remote": name, "mountPoint": point}
+
+
+def cmd_unmount(args):
+    name = require_name(args.get("remote"))
+    cfg = load_config()
+    point = do_unmount(cfg, name, force=args.get("force", False))
+    set_enabled(name, False)
+    return {"ok": True, "remote": name, "mountPoint": point}
+
+
+def cmd_remount(args):
+    name = require_name(args.get("remote"))
+    ensure_daemon()
+    cfg = load_config()
+    do_unmount(cfg, name, force=True)
+    cfg = set_enabled(name, True)
+    point = do_mount(cfg, name)
+    record_health(name, ok=True)
+    return {"ok": True, "remote": name, "mountPoint": point}
+
+
+def cmd_refresh(args):
+    """Re-read the top folder (a real listing, inside the mount's own session:
+    this is the health probe), then refresh the whole tree in the background."""
+    name = require_name(args.get("remote"))
+    cfg = load_config()
+    point = mount_point(cfg, name)
+    if not daemon_up():
+        raise Fail("The omarclone service isn't running.", "daemon-down")
+    mounted = rc_mounts()
+    if point not in mounted:
+        raise Fail("%s isn't mounted." % name, "not-mounted")
+    fs_name = mounted[point]
+    try:
+        result = rc("vfs/refresh", {"fs": fs_name}, timeout=90)
+    except Fail as exc:
+        record_health(name, error=str(exc))
+        raise
+    problems = [str(v) for v in (result.get("result") or {}).values() if str(v) != "OK"]
+    if problems:
+        record_health(name, error=problems[0])
+        raise Fail(clip(problems[0]), "signin" if is_signin_error(problems[0]) else "unreachable")
+    record_health(name, ok=True)
+    try:
+        rc("vfs/refresh", {"fs": fs_name, "recursive": True, "_async": True}, timeout=10)
+    except Fail:
+        pass
+    return {"ok": True, "remote": name}
+
+
+def cmd_forget(args):
+    name = require_name(args.get("remote"))
+    cfg = load_config()
+    if name in cfg["mounts"]:
+        do_unmount(cfg, name, force=args.get("force", False))
+        with Locked("config"):
+            cfg = load_config()
+            cfg["mounts"].pop(name, None)
+            save_config(cfg)
+    with Locked("health"):
+        health = load_health()
+        if health.pop(name, None) is not None:
+            write_json(HEALTH_FILE, health)
+    return {"ok": True, "remote": name}
+
+
+def cmd_delete_remote(args):
+    name = args.get("remote") or ""
+    known_remote(name)
+    ensure_daemon()
+    if valid_name(name):
+        cmd_forget({"remote": name, "force": args.get("force", False)})
+    rc("config/delete", {"name": name}, timeout=15)
+    return {"ok": True, "remote": name}
+
+
+def cmd_restore(_args):
+    if not wait_for_daemon(30):
+        raise Fail("rclone didn't start.", "daemon-down")
+    cfg = load_config()
+    names = {r["name"] for r in list_remotes()}
+    done, failed = [], []
+    for name, entry in sorted(cfg["mounts"].items()):
+        if not entry.get("enabled"):
+            continue
+        if name not in names:
+            record_health(name, mount_error="rclone has no remote called %s any more." % name)
+            failed.append(name)
+            continue
+        try:
+            do_mount(cfg, name)
+            done.append(name)
+        except Fail as exc:
+            failed.append(name)
+            print("omarclone: %s: %s" % (name, exc), file=sys.stderr)
+    return {"ok": True, "mounted": done, "failed": failed}
+
+
+def cmd_cleanup(_args):
+    cfg = load_config()
+    root = mount_root(cfg) + os.sep
+    cleaned = []
+    for point in proc_mounts():
+        if point.startswith(root):
+            lazy_unmount(point)
+            cleaned.append(point)
+    return {"ok": True, "cleaned": cleaned}
+
+
+# ---------------------------------------------------------------- service
+
+UNIT_TEMPLATE = """{marker}
+# The rclone daemon behind the omarclone bar plugin. Delete this file (or use
+# `omarclone teardown`) to remove it; your remotes and files are not touched.
+[Unit]
+Description=omarclone: rclone remote-control daemon and cloud mounts
+Documentation=https://github.com/bertineer/omarclone
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStartPre=/usr/bin/mkdir -p -m 700 %t/omarclone
+ExecStartPre=-/usr/bin/rm -f %t/omarclone/rc.sock
+ExecStart={rclone} rcd --rc-addr unix://%t/omarclone/rc.sock --rc-no-auth --log-level NOTICE
+ExecStartPost=-/usr/bin/python3 %h/.config/omarchy/plugins/bertineer.omarclone/bin/omarclone restore
+ExecStopPost=-/usr/bin/python3 %h/.config/omarchy/plugins/bertineer.omarclone/bin/omarclone cleanup
+Restart=on-failure
+SuccessExitStatus=143
+RestartSec=10
+TimeoutStartSec=180
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def cmd_setup(_args):
+    exe = rclone_path()
+    if not exe:
+        raise Fail("rclone isn't installed.", "no-rclone")
+    if os.path.exists(UNIT_FILE) and not unit_state()["ours"]:
+        raise Fail("%s exists and wasn't written by omarclone; leaving it alone." % UNIT_FILE, "foreign-unit")
+    os.makedirs(UNIT_DIR, exist_ok=True)
+    content = UNIT_TEMPLATE.format(marker=UNIT_MARKER, rclone=exe)
+    tmp = UNIT_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.replace(tmp, UNIT_FILE)
+    with Locked("config"):
+        save_config(load_config())
+    for cmd in (["daemon-reload"], ["enable", "--now", UNIT_NAME]):
+        res = subprocess.run(["systemctl", "--user"] + cmd, capture_output=True, text=True, timeout=60)
+        if res.returncode != 0:
+            raise Fail(clip(res.stderr or "systemctl %s failed" % cmd[0]), "systemctl")
+    if not wait_for_daemon(20):
+        raise Fail("The service started but rclone isn't answering yet.", "daemon-down")
+    return {"ok": True, "unit": UNIT_FILE}
+
+
+def cmd_teardown(_args):
+    state = unit_state()
+    if state["installed"] and not state["ours"]:
+        raise Fail("%s wasn't written by omarclone; leaving it alone." % UNIT_FILE, "foreign-unit")
+    subprocess.run(["systemctl", "--user", "disable", "--now", UNIT_NAME], capture_output=True, timeout=60)
+    if state["installed"]:
+        os.unlink(UNIT_FILE)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=30)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- raw rc
+
+RC_ALLOWED = {
+    "config/providers", "config/create", "config/update", "config/oauthstatus",
+    "config/oauthstop", "config/listremotes", "operations/fsinfo",
+}
+
+
+def cmd_rc(args):
+    command = args.get("command") or ""
+    if command not in RC_ALLOWED:
+        raise Fail("rc command not allowed: %s" % clip(command, 60), "bad-command")
+    raw = sys.stdin.read(256 * 1024) if not sys.stdin.isatty() else ""
+    try:
+        params = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        raise Fail("parameters must be JSON", "bad-params")
+    if not isinstance(params, dict):
+        raise Fail("parameters must be a JSON object", "bad-params")
+    ensure_daemon()
+    timeout = 600 if command in ("config/create", "config/update") else 30
+    result = rc(command, params, timeout=timeout)
+    if command == "config/providers":
+        result = slim_providers(result)
+    return {"ok": True, "result": result}
+
+
+def slim_providers(data):
+    """Only what the add-remote form needs, and nothing hidden."""
+    out = []
+    for p in data.get("providers") or []:
+        if not isinstance(p, dict) or p.get("Hide"):
+            continue
+        options = []
+        for o in p.get("Options") or []:
+            if not isinstance(o, dict) or o.get("Hide"):
+                continue
+            options.append({
+                "Name": o.get("Name"),
+                "Help": clip(o.get("Help"), 1200),
+                "Default": o.get("DefaultStr") if o.get("DefaultStr") is not None else "",
+                "Required": bool(o.get("Required")),
+                "IsPassword": bool(o.get("IsPassword")),
+                "Advanced": bool(o.get("Advanced")),
+                "Exclusive": bool(o.get("Exclusive")),
+                "Type": o.get("Type") or "string",
+                "Provider": o.get("Provider") or "",
+                "Examples": [
+                    {"Value": str(e.get("Value", "")), "Help": clip(e.get("Help"), 160), "Provider": e.get("Provider") or ""}
+                    for e in (o.get("Examples") or [])[:400] if isinstance(e, dict)
+                ],
+            })
+        out.append({"Name": p.get("Name"), "Description": clip(p.get("Description"), 120), "Options": options})
+    out.sort(key=lambda p: str(p.get("Description") or p.get("Name")).lower())
+    return {"providers": out}
+
+
+# ---------------------------------------------------------------- main
+
+COMMANDS = {
+    "status": cmd_status, "mount": cmd_mount, "unmount": cmd_unmount, "remount": cmd_remount,
+    "refresh": cmd_refresh, "forget": cmd_forget, "delete-remote": cmd_delete_remote,
+    "restore": cmd_restore, "cleanup": cmd_cleanup, "setup": cmd_setup, "teardown": cmd_teardown,
+    "rc": cmd_rc,
+}
+
+
+def parse(argv):
+    if not argv or argv[0] not in COMMANDS:
+        raise Fail("usage: omarclone {%s} ..." % "|".join(sorted(COMMANDS)), "usage")
+    cmd, rest = argv[0], argv[1:]
+    args = {"force": False}
+    positional = []
+    i = 0
+    while i < len(rest):
+        if rest[i] == "--force":
+            args["force"] = True
+        elif rest[i] == "--folder" and i + 1 < len(rest):
+            args["folder"] = rest[i + 1]
+            i += 1
+        elif rest[i] == "--":
+            positional.extend(rest[i + 1:])
+            break
+        else:
+            positional.append(rest[i])
+        i += 1
+    if cmd == "rc":
+        args["command"] = positional[0] if positional else ""
+    elif positional:
+        args["remote"] = positional[0]
+    return cmd, args
+
+
+def main(argv):
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        cmd, args = parse(argv)
+        result = COMMANDS[cmd](args)
+        print(json.dumps(result))
+        return 0
+    except Fail as exc:
+        print(json.dumps({"ok": False, "error": clip(str(exc)), "code": exc.code}))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

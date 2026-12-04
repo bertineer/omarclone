@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A problem with rclone or a provider itself
+    url: https://forum.rclone.org
+    about: If `rclone mount` or `rclone config` fails the same way in a terminal, the rclone forum is the right place.
+  - name: Security problem
+    url: https://github.com/bertineer/omarclone/security/advisories/new
+    about: Report it privately, not as an issue.

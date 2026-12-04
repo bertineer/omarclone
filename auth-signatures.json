@@ -1,0 +1,24 @@
+{
+  "_comment": "Lower-case substrings that mean a remote's sign-in is no longer accepted. Matched against rclone error text. Add a backend's message here (with a source link in the pull request); no code change is needed.",
+  "signin": [
+    "invalid_grant",
+    "couldn't fetch token",
+    "token expired",
+    "token has been expired or revoked",
+    "please reauth",
+    "rclone config reconnect",
+    "trust token expired",
+    "missing icloud trust token",
+    "incorrect username or password",
+    "auth session state lost",
+    "missing pcs cookies",
+    "requestpcs(",
+    "401 unauthorized",
+    "http error 401",
+    "invalid_client",
+    "unauthenticated",
+    "authentication failed",
+    "access token expired",
+    "refresh token"
+  ]
+}
