@@ -106,6 +106,8 @@ Item {
   function remount(remote) { run("remount", remote) }
   function forget(remote) { run("forget", remote, ["--force"]) }
   function deleteRemote(remote) { run("delete-remote", remote, ["--force"]) }
+  // Undo a remote the add wizard started but didn't finish; fine if rclone never saved it.
+  function discardRemote(remote) { run("delete-remote", remote, ["--force", "--missing-ok"]) }
   function setup() { run("setup", "") }
 
   function installRclone() {
@@ -176,7 +178,7 @@ Item {
   }
 
   function cancelOauth() {
-    Quickshell.execDetached(["sh", "-c", "printf '{}' | python3 \"$0\" rc config/oauthstop", helper])
+    Quickshell.execDetached(["python3", helper, "rc", "config/oauthstop"])
   }
 
   Process {
@@ -208,7 +210,7 @@ Item {
 
   Process {
     id: oauthProcess
-    command: ["sh", "-c", "printf '{}' | python3 \"$0\" rc config/oauthstatus", root.helper]
+    command: ["python3", root.helper, "rc", "config/oauthstatus"]
     stdout: StdioCollector { id: oauthOut; waitForEnd: true }
     onExited: {
       var reply = null

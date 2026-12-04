@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "bertineer.omarclone",
   "name": "omarclone",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "bertineer",
   "license": "MIT",
   "description": "Every rclone remote in the bar: mount clouds under ~/Cloud, see their health, refresh them, and sign in again when a provider asks.",

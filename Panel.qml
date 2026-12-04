@@ -158,6 +158,10 @@ Panel {
     property string answer: ""
     property string message: ""
     property string error: ""
+    // Set once config/create is sent: rclone may already have saved the remote,
+    // so a failed or cancelled add must delete it again.
+    property bool partial: false
+    property string discardName: ""     // cancelled mid-request: delete when rclone replies
 
     readonly property var provider: {
       for (var i = 0; i < providers.length; i++) if (providers[i].Name === providerName) return providers[i]
@@ -170,12 +174,12 @@ Panel {
 
     function startAdd() {
       mode = "add"; phase = "pick"; remote = ""; nameInput = ""; providerName = ""
-      values = ({}); showAdvanced = false; question = null; answer = ""; message = ""; error = ""
+      values = ({}); showAdvanced = false; question = null; answer = ""; message = ""; error = ""; partial = false
       if (providers.length === 0) svc.rcCall("providers", "config/providers", {})
     }
 
     function startSignin(name) {
-      mode = "signin"; remote = name; phase = "working"; question = null; answer = ""; message = ""; error = ""
+      mode = "signin"; remote = name; phase = "working"; question = null; answer = ""; message = ""; error = ""; partial = false
       svc.rcCall("signin", "config/update", { name: name, parameters: {}, opt: { nonInteractive: true } })
     }
 
@@ -208,6 +212,7 @@ Panel {
       }
       error = ""
       phase = "working"
+      partial = true
       svc.rcCall("create", "config/create", {
         name: remote, type: providerName, parameters: Model.buildParameters(all, values),
         opt: { nonInteractive: true, obscure: true }
@@ -230,14 +235,21 @@ Panel {
         else error = err
         return
       }
+      if (discardName !== "") {
+        svc.discardRemote(discardName)
+        discardName = ""
+        return
+      }
       if (!ok) {
         phase = "error"
         error = err
+        discard()
         return
       }
       var step = Model.configStep(result)
       if (step.done) {
         phase = "done"
+        partial = false
         if (mode === "signin") {
           message = strings.t("wizard.doneSignin").arg(remote)
           svc.remount(remote)
@@ -254,8 +266,19 @@ Panel {
       phase = "question"
     }
 
+    function discard() {
+      if (!partial) return
+      partial = false
+      svc.discardRemote(remote)
+    }
+
     function cancel() {
-      if (svc.rcBusy) svc.cancelOauth()
+      if (svc.rcBusy) {
+        if (partial) { discardName = remote; partial = false }
+        svc.cancelOauth()
+      } else {
+        discard()
+      }
       root.view = "list"
     }
   }

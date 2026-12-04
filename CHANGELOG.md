@@ -5,6 +5,12 @@ lives in `manifest.json`.
 
 ## Unreleased
 
+## 0.1.1 - 2026-12-04
+
+- Fixed: cancelling **Add a remote**, or a sign-in that fails while adding one, left a half-made
+  remote in rclone's config. It's now removed, so trying again with the same name works.
+- The panel runs the helper directly instead of through `sh -c` for browser sign-in status.
+
 ## 0.1.0 - 2026-12-04
 
 First release.

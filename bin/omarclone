@@ -675,12 +675,14 @@ def cmd_forget(args):
 
 def cmd_delete_remote(args):
     name = args.get("remote") or ""
+    if args.get("missing_ok") and name not in {r["name"] for r in list_remotes()}:
+        return {"ok": True, "remote": name, "deleted": False}
     known_remote(name)
     ensure_daemon()
     if valid_name(name):
         cmd_forget({"remote": name, "force": args.get("force", False)})
     rc("config/delete", {"name": name}, timeout=15)
-    return {"ok": True, "remote": name}
+    return {"ok": True, "remote": name, "deleted": True}
 
 
 def cmd_restore(_args):
@@ -783,13 +785,19 @@ RC_ALLOWED = {
     "config/providers", "config/create", "config/update", "config/oauthstatus",
     "config/oauthstop", "config/listremotes", "operations/fsinfo",
 }
+# Commands that take no parameters: stdin isn't read, so the panel can run them
+# directly without a pipe and they can never wait on an open stdin.
+RC_NO_PARAMS = {"config/oauthstatus", "config/oauthstop", "config/listremotes"}
 
 
 def cmd_rc(args):
     command = args.get("command") or ""
     if command not in RC_ALLOWED:
         raise Fail("rc command not allowed: %s" % clip(command, 60), "bad-command")
-    raw = sys.stdin.read(256 * 1024) if not sys.stdin.isatty() else ""
+    if command in RC_NO_PARAMS or sys.stdin is None or sys.stdin.isatty():
+        raw = ""
+    else:
+        raw = sys.stdin.read(256 * 1024)
     try:
         params = json.loads(raw) if raw.strip() else {}
     except ValueError:
@@ -854,6 +862,8 @@ def parse(argv):
     while i < len(rest):
         if rest[i] == "--force":
             args["force"] = True
+        elif rest[i] == "--missing-ok":
+            args["missing_ok"] = True
         elif rest[i] == "--folder" and i + 1 < len(rest):
             args["folder"] = rest[i + 1]
             i += 1

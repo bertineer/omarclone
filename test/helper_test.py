@@ -112,6 +112,11 @@ class RcSafety(unittest.TestCase):
         self.assertNotIn("core/command", oc.RC_ALLOWED)
         self.assertNotIn("operations/deletefile", oc.RC_ALLOWED)
 
+    def test_no_param_commands_never_read_stdin(self):
+        self.assertTrue(oc.RC_NO_PARAMS <= oc.RC_ALLOWED)
+        for command in ("config/create", "config/update", "config/providers"):
+            self.assertNotIn(command, oc.RC_NO_PARAMS)
+
     def test_slim_providers_drops_hidden(self):
         data = {"providers": [
             {"Name": "iclouddrive", "Description": "iCloud Drive", "Options": [
