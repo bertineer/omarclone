@@ -132,6 +132,8 @@ To add your provider:
 - Add a line under **Unreleased** in [CHANGELOG.md](CHANGELOG.md).
 - New behaviour gets a test: logic goes in `Model.js` with a case in `test/model-test.js`; helper
   behaviour gets a case in `test/helper_test.py`.
+- `omarchy plugin update` pulls straight from `main`, not from releases, so everything merged reaches
+  users the next time they update. `main` must always work.
 - By contributing, you agree that your work is released under the [MIT License](LICENSE).
 
 Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
